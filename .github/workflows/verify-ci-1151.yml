@@ -1,0 +1,56 @@
+name: Verify CI fixes for 1.1.51 (fork only)
+
+on:
+  push:
+    branches: [verify/ci-1.1.51]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  NO_COLOR: ""
+  COLORTERM: truecolor
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/install-linux-ci-deps.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --lib --all-targets -- -D warnings
+      - if: always()
+        run: cargo clippy -p alphagrep --locked --all-targets -- -D warnings
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: python3 scripts/install-linux-ci-deps.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - run: cargo test --lib --locked -- --test-threads=4
+      - if: always()
+        name: Integration tests that their job skips when the unit tests fail
+        run: >
+          cargo test --locked --no-fail-fast
+          --test llamacpp_compat --test provider_request_audit --test render_preferences
+          --test phase2_proof --test reporting_eval --test ui_consistency --test agent_eval
+      - if: always()
+        run: cargo test -p alphagrep --locked
