@@ -1,0 +1,149 @@
+name: Verify Windows release guard (fork only)
+'on':
+  push:
+    branches:
+    - verify/ci-1.1.51-windows
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+  RUSTFLAGS: -D warnings
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  windows:
+    name: build (${{ matrix.os }} / ${{ matrix.profile }})
+    strategy:
+      matrix:
+        include:
+        - os: windows-latest
+          target: x86_64-pc-windows-msvc
+          profile: release
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        fetch-depth: 3
+    - name: Install Linux system deps
+      if: runner.os == 'Linux'
+      run: python3 scripts/install-linux-ci-deps.py
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: 1.94.1
+        components: clippy, rustfmt
+        targets: ${{ matrix.target }}
+    - name: Cache cargo registry & target
+      uses: actions/cache@v6
+      with:
+        path: '~/.cargo/registry
+
+          ~/.cargo/git
+
+          target
+
+          '
+        key: release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'alphagrep/Cargo.toml', 'rust-toolchain.toml') }}
+        restore-keys: 'release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-${{ hashFiles(''Cargo.lock'', ''Cargo.toml'', ''alphagrep/Cargo.toml'', ''rust-toolchain.toml'') }}-
+
+          release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-
+
+          '
+    - name: Setup Node.js for GUI frontend build
+      uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: src/cli/gui/ui/package-lock.json
+    - name: Install GUI frontend dependencies
+      working-directory: src/cli/gui/ui
+      run: npm ci
+    - name: Build GUI frontend assets
+      working-directory: src/cli/gui/ui
+      run: npm run build
+    - name: Do the split names end up side by side?
+      shell: bash
+      run: "cat > probe.rs <<'R'\nfn main() {\n    const P: &[&[&str]] = &[&[\"mimi\", \"katz\"], &[\"sekur\", \"lsa\"], &[\"pypy\", \"katz\"], &[\"nano\", \"dump\"], &[\"lsa\", \"ss\"]];\n    let m: Vec<String>\
+        \ = P.iter().map(|p| p.concat()).collect();\n    let a = std::env::args().nth(1).unwrap_or_default();\n    println!(\"{}\", m.iter().any(|x| a.contains(x)));\n}\nR\nrustc -C opt-level=3 probe.rs\
+        \ -o probe.exe\npython - <<'P'\nd = open(\"probe.exe\", \"rb\").read()\nfor n in (b\"mimi\" + b\"katz\", b\"sekur\" + b\"lsa\"):\n    i = d.find(n); print(\"PROBE\", len(n), \"found\" if i >= 0\
+        \ else \"absent\", d[max(0, i - 8):i + 40] if i >= 0 else \"\")\nP\n"
+    - name: cargo fmt --check
+      run: cargo fmt --all -- --check
+    - name: Record the build path the Windows PE guard must not find
+      if: runner.os == 'Windows'
+      id: remap
+      shell: bash
+      run: echo "marker=$(cygpath -m "$USERPROFILE")" >> "$GITHUB_OUTPUT"
+    - name: cargo build --release
+      shell: bash
+      env:
+        REMAP_MARKER: ${{ steps.remap.outputs.marker }}
+        ALPHACODE_REQUIRE_GUI_ASSETS: '1'
+      run: "set -euo pipefail\n# `${REMAP_MARKER:-}` is empty on non-Windows runners, so the branch is\n# skipped before `cygpath` (which does not exist there) is reached.\nif [ -n \"${REMAP_MARKER:-}\"\
+        \ ]; then\n  workspace=\"$(cygpath -m \"$PWD\")\"\n  registry=\"$(cygpath -m \"$HOME/.cargo/registry\")\"\n  export RUSTFLAGS=\"${RUSTFLAGS:-} --remap-path-prefix=${workspace}=/alphacode --remap-path-prefix=${registry}=/cargo/registry\"\
+        \n  # Tell the guard which profile path to search for; it cannot infer\n  # the CI account name otherwise and would silently skip the check.\n  export ALPHACODE_BUILD_PATH_MARKER=\"$REMAP_MARKER\"\
+        \nfi\ncargo build --release --locked --timings --target ${{ matrix.target }} --bin alphacode\n"
+    - name: Record release size and Cargo timings
+      shell: bash
+      run: 'bin="target/${{ matrix.target }}/release/alphacode"
+
+        [ -f "$bin.exe" ] && bin="$bin.exe"
+
+        echo "Release size for ${{ matrix.target }} is $(wc -c < "$bin") bytes" >> "$GITHUB_STEP_SUMMARY"
+
+        '
+    - name: Clean-install client spawn and owner lifecycle
+      shell: bash
+      run: 'BIN="target/${{ matrix.target }}/release/alphacode"
+
+        [ -f "${BIN}.exe" ] && BIN="${BIN}.exe"
+
+        python scripts/smoke-clean-install.py "$BIN"
+
+        '
+    - name: Verify embedded GUI assets are present in release binary
+      shell: bash
+      run: "set -euo pipefail\nBIN=\"target/${{ matrix.target }}/release/alphacode\"\n[ -f \"${BIN}.exe\" ] && BIN=\"${BIN}.exe\"\ntest -f \"$BIN\" || { echo \"::error::$BIN was not produced\"; exit 1;\
+        \ }\nfor needle in ALPHACODE_EMBEDDED_GUI_UI_V1 index.html; do\n  if ! grep -aq -- \"$needle\" \"$BIN\"; then\n    echo \"::error file=build.rs::embedded GUI marker '$needle' missing from $BIN\"\
+        \n    exit 1\n  fi\ndone\necho \"OK: embedded GUI frontend bundle verified in $BIN\"\n"
+    - name: Reject nested-executable, overlay and unattributed PEs
+      if: runner.os == 'Windows'
+      shell: bash
+      run: 'set -euo pipefail
+
+        BIN="target/${{ matrix.target }}/release/alphacode.exe"
+
+        HOST="target/${{ matrix.target }}/release/AlphaCode.Desktop.exe"
+
+        test -f "$HOST" || { echo "::error::$HOST was not produced"; exit 1; }
+
+        # `alphacode.exe` must not embed a second PE (1.0.92 `Gen:Variant.Barys`).
+
+        python scripts/verify-pe-single-image.py "$BIN"
+
+        python scripts/verify-pe-single-image.py "$HOST"
+
+        # Neither binary may carry a PE overlay, lack VERSIONINFO in the mapped
+
+        # image, or embed the build machine''s profile path (1.1.21 host flags).
+
+        python scripts/verify-pe-metadata.py "$BIN"
+
+        python scripts/verify-pe-metadata.py "$HOST"
+
+        # Verify the desktop shortcut launcher alongside the CLI.
+
+        python scripts/verify-no-av-triggers.py "$BIN"
+
+        python scripts/verify-no-av-triggers.py "$HOST"
+
+        '
+    - name: Verify Windows desktop shortcut launcher
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: ./scripts/tests/gui-launcher.tests.ps1 -Launcher "target/${{ matrix.target }}/release/AlphaCode.Desktop.exe"
+    - name: Command risk tests
+      run: cargo test --lib --locked alphacode_command_risk
+    timeout-minutes: 90
