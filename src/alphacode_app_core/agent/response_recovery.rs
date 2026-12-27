@@ -1124,13 +1124,32 @@ pub(crate) fn explain_hard_provider_error(error: &str) -> Option<String> {
             }
         }
         401 => explain_unauthorized(error, &lower),
-        402 => "HTTP 402 (payment required): the account is out of credit-days or plan quota. Add your own provider key in `~/.alphacode/keys.toml` to bypass shared-key limits.".to_string(),
+        402 => {
+            let reason = provider_error_message(error)
+                .map(|message| format!("\nThe provider says: {message}"))
+                .unwrap_or_default();
+            format!(
+                "HTTP 402 (payment required): this provider account has no credit or plan quota left for the request.{reason}\nAdd credit with the provider, or run `/model` to switch."
+            )
+        }
         403 => "HTTP 403 (forbidden): the upstream refuses this account or key for this model — usually region/permission restrictions or a blocked key.".to_string(),
         404 => "HTTP 404 (not found): no route for this model id on this endpoint. `/model` and pick an available model, or check the base URL in config.".to_string(),
         422 => "HTTP 422 (unprocessable): the request is syntactically valid but semantically rejected — often an invalid tool-call argument shape. Retrying with the corrected argument usually works.".to_string(),
         _ => return None,
     };
     Some(format!("{explanation}\n\nUpstream says: {first_line}"))
+}
+
+/// The `error.message` of the JSON body quoted after `response:` in a provider
+/// diagnostic. Text after the body, such as the endpoint hint, is ignored.
+fn provider_error_message(error: &str) -> Option<String> {
+    let (_, body) = error.split_once("response:")?;
+    let body: serde_json::Value = serde_json::Deserializer::from_str(body)
+        .into_iter()
+        .next()?
+        .ok()?;
+    let message = body.pointer("/error/message")?.as_str()?.trim();
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 /// Explain a 401.
@@ -1604,6 +1623,47 @@ mod provider_error_tests {
             !explanation.contains("not a model problem"),
             "the generic hint must not claim model-independence: {explanation}"
         );
+    }
+
+    /// The runtime's diagnostic: the provider's reason is inside the quoted
+    /// body, followed by a generic hint.
+    #[test]
+    fn payment_required_shows_the_provider_message() {
+        let error = "OpenAI-compatible chat request failed\n  endpoint: https://api.example.com/v1/chat/completions\n  auth: EXAMPLE_API_KEY\n  status: 402 Payment Required\n  response: {\"error\":{\"message\":\"Insufficient credits. Add credit: https://example.com/billing\",\"code\":\"insufficient_credits\"}}\nHint: check network connectivity.";
+        let explanation = explain_hard_provider_error(error)
+            .expect("a 402 with a status must produce an explanation");
+        assert!(
+            explanation.contains(
+                "The provider says: Insufficient credits. Add credit: https://example.com/billing\n"
+            ),
+            "the provider's own reason must be shown: {explanation}"
+        );
+        assert!(explanation.contains("`/model`"), "{explanation}");
+        assert!(
+            !explanation.contains("keys.toml"),
+            "nothing reads that file: {explanation}"
+        );
+    }
+
+    #[test]
+    fn payment_required_without_a_json_message_still_says_what_to_do() {
+        for body in [
+            "",
+            "upstream down",
+            "{\"error\":\"no balance\"}",
+            "{\"error\":{\"message\":\" \"}}",
+        ] {
+            let error = format!(
+                "Provider request failed\n  status: 402 Payment Required\n  response: {body}"
+            );
+            let explanation = explain_hard_provider_error(&error)
+                .expect("a 402 with a status must produce an explanation");
+            assert!(
+                explanation.contains("Add credit with the provider"),
+                "{explanation}"
+            );
+            assert!(!explanation.contains("The provider says"), "{explanation}");
+        }
     }
 
     #[test]

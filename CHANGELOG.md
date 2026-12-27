@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A 402 from a provider now shows the provider's own message and asks you to add credit or switch models. It pointed to `~/.alphacode/keys.toml`, which nothing reads.
+
 ## [1.1.52]
 
 ### Fixed
