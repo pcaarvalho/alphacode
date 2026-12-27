@@ -1,6 +1,7 @@
 name: Verify 402 message (fork only)
 
 on:
+  workflow_dispatch:
   push:
     branches: [verify/402-message]
 
